@@ -1,138 +1,146 @@
 package com.santaboss.entity;
 
-import net.minecraft.entity.EntityType;
-import net.minecraft.entity.LivingEntity;
-import net.minecraft.entity.ai.goal.*;
-import net.minecraft.entity.attribute.DefaultAttributeContainer;
-import net.minecraft.entity.attribute.EntityAttributes;
-import net.minecraft.entity.boss.BossBar;
-import net.minecraft.entity.boss.ServerBossBar;
-import net.minecraft.entity.damage.DamageSource;
-import net.minecraft.entity.mob.HostileEntity;
-import net.minecraft.entity.player.PlayerEntity;
-import net.minecraft.server.network.ServerPlayerEntity;
-import net.minecraft.server.world.ServerWorld;
-import net.minecraft.sound.SoundEvent;
-import net.minecraft.sound.SoundEvents;
-import net.minecraft.text.Text;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.world.World;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerBossEvent;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.world.BossEvent;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.ai.goal.*;
+import net.minecraft.world.entity.ai.goal.target.HurtByTargetGoal;
+import net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal;
+import net.minecraft.world.entity.monster.Monster;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.Level;
 
-public class SantaBossEntity extends HostileEntity {
- private final ServerBossBar bossBar = new ServerBossBar(
- Text.literal("§c§lSanta Claus"),
- BossBar.Color.RED,
- BossBar.Style.PROGRESS
- );
+public class SantaBossEntity extends Monster {
+    private final ServerBossEvent bossEvent = new ServerBossEvent(
+            Component.literal("§c§lSanta Claus"),
+            BossEvent.BossBarColor.RED,
+            BossEvent.BossBarOverlay.PROGRESS
+    );
 
- private int attackCooldown = 0;
- private int phase = 1;
+    private int attackCooldown = 0;
+    private int phase = 1;
+    private int presentThrowCooldown = 0;
 
- public SantaBossEntity(EntityType<? extends HostileEntity> entityType, World world) {
- super(entityType, world);
- this.experiencePoints = 100;
- this.setPersistent();
- }
+    public SantaBossEntity(EntityType<? extends Monster> type, Level level) {
+        super(type, level);
+        this.xpReward = 150;
+        this.setPersistenceRequired();
+    }
 
- public static DefaultAttributeContainer.Builder createAttributes() {
- return HostileEntity.createHostileAttributes()
- .add(EntityAttributes.GENERIC_MAX_HEALTH, 300.0)
- .add(EntityAttributes.GENERIC_MOVEMENT_SPEED, 0.32)
- .add(EntityAttributes.GENERIC_ATTACK_DAMAGE, 12.0)
- .add(EntityAttributes.GENERIC_FOLLOW_RANGE, 48.0)
- .add(EntityAttributes.GENERIC_KNOCKBACK_RESISTANCE, 0.8)
- .add(EntityAttributes.GENERIC_ARMOR, 8.0);
- }
+    public static AttributeSupplier.Builder createSantaAttributes() {
+        return Monster.createMonsterAttributes()
+                .add(Attributes.MAX_HEALTH, 350.0)
+                .add(Attributes.MOVEMENT_SPEED, 0.34)
+                .add(Attributes.ATTACK_DAMAGE, 14.0)
+                .add(Attributes.FOLLOW_RANGE, 48.0)
+                .add(Attributes.KNOCKBACK_RESISTANCE, 0.85)
+                .add(Attributes.ARMOR, 10.0)
+                .add(Attributes.ARMOR_TOUGHNESS, 4.0);
+    }
 
- @Override
- protected void initGoals() {
- this.goalSelector.add(0, new SwimGoal(this));
- this.goalSelector.add(1, new MeleeAttackGoal(this, 1.1, false));
- this.goalSelector.add(2, new LookAtEntityGoal(this, PlayerEntity.class, 16.0f));
- this.goalSelector.add(3, new LookAroundGoal(this));
- this.goalSelector.add(4, new WanderAroundFarGoal(this, 0.8));
+    @Override
+    protected void registerGoals() {
+        this.goalSelector.addGoal(0, new FloatGoal(this));
+        this.goalSelector.addGoal(1, new MeleeAttackGoal(this, 1.15, true));
+        this.goalSelector.addGoal(2, new LookAtPlayerGoal(this, Player.class, 16.0f));
+        this.goalSelector.addGoal(3, new RandomLookAroundGoal(this));
+        this.goalSelector.addGoal(4, new WaterAvoidingRandomStrollGoal(this, 0.85));
 
- this.targetSelector.add(1, new RevengeGoal(this));
- this.targetSelector.add(2, new ActiveTargetGoal<>(this, PlayerEntity.class, true));
- }
+        this.targetSelector.addGoal(1, new HurtByTargetGoal(this));
+        this.targetSelector.addGoal(2, new NearestAttackableTargetGoal<>(this, Player.class, true));
+    }
 
- @Override
- public void tick() {
- super.tick();
+    @Override
+    public void tick() {
+        super.tick();
 
- if (!this.getWorld().isClient) {
- this.bossBar.setPercent(this.getHealth() / this.getMaxHealth());
+        if (!this.level().isClientSide) {
+            this.bossEvent.setProgress(this.getHealth() / this.getMaxHealth());
 
- if (this.getHealth() < this.getMaxHealth() * 0.5f && phase == 1) {
- phase = 2;
- this.getWorld().getPlayers().forEach(p ->
- p.sendMessage(Text.literal("§c§lSanta enters Phase 2: Naughty List Activated!"), false)
- );
- }
+            // Phase transition
+            if (this.getHealth() < this.getMaxHealth() * 0.5f && phase == 1) {
+                phase = 2;
+                this.level().players().forEach(p ->
+                        p.sendSystemMessage(Component.literal("§c§lSanta enters Phase 2: The Naughty List is open!"))
+                );
+                this.playSound(SoundEvents.ELDER_GUARDIAN_CURSE, 1.5f, 0.8f);
+            }
 
- if (attackCooldown > 0) attackCooldown--;
+            if (attackCooldown > 0) attackCooldown--;
+            if (presentThrowCooldown > 0) presentThrowCooldown--;
 
- // Special attack: throw presents (snowballs styled as gifts)
- if (attackCooldown <= 0 && this.getTarget() != null && this.distanceTo(this.getTarget()) < 20) {
- if (this.getRandom().nextInt(40) == 0) {
- this.performPresentAttack();
- attackCooldown = 60;
- }
- }
- }
- }
+            // Special present throw attack
+            LivingEntity target = this.getTarget();
+            if (target != null && presentThrowCooldown <= 0 && this.distanceTo(target) < 18.0) {
+                if (this.getRandom().nextInt(phase == 2 ? 25 : 45) == 0) {
+                    performPresentAttack(target);
+                    presentThrowCooldown = phase == 2 ? 40 : 70;
+                }
+            }
+        }
+    }
 
- private void performPresentAttack() {
- LivingEntity target = this.getTarget();
- if (target == null) return;
+    private void performPresentAttack(LivingEntity target) {
+        // Damage + strong knockback
+        target.hurt(this.damageSources().mobAttack(this), phase == 2 ? 10.0f : 7.0f);
+        double dx = target.getX() - this.getX();
+        double dz = target.getZ() - this.getZ();
+        target.setDeltaMovement(dx * 0.55, 0.55, dz * 0.55);
+        target.hurtMarked = true;
 
- // Simple knockback + damage for now
- target.damage(this.getDamageSources().mobAttack(this), 8.0f);
- target.addVelocity(
- (target.getX() - this.getX()) * 0.4,
- 0.4,
- (target.getZ() - this.getZ()) * 0.4
- );
- this.playSound(SoundEvents.ENTITY_SNOWBALL_THROW, 1.5f, 0.6f);
- this.getWorld().getPlayers().forEach(p ->
- p.sendMessage(Text.literal("§aSanta throws a present!"), true)
- );
- }
+        this.playSound(SoundEvents.SNOWBALL_THROW, 1.8f, 0.5f);
+        this.level().players().forEach(p ->
+                p.displayClientMessage(Component.literal("§a§lSanta hurls a present!"), true)
+        );
+    }
 
- @Override
- public void onStartedTrackingBy(ServerPlayerEntity player) {
- super.onStartedTrackingBy(player);
- this.bossBar.addPlayer(player);
- }
+    @Override
+    public void startSeenByPlayer(ServerPlayer player) {
+        super.startSeenByPlayer(player);
+        this.bossEvent.addPlayer(player);
+    }
 
- @Override
- public void onStoppedTrackingBy(ServerPlayerEntity player) {
- super.onStoppedTrackingBy(player);
- this.bossBar.removePlayer(player);
- }
+    @Override
+    public void stopSeenByPlayer(ServerPlayer player) {
+        super.stopSeenByPlayer(player);
+        this.bossEvent.removePlayer(player);
+    }
 
- @Override
- protected SoundEvent getAmbientSound() {
- return SoundEvents.ENTITY_VILLAGER_YES;
- }
+    @Override
+    protected SoundEvent getAmbientSound() {
+        return SoundEvents.VILLAGER_YES;
+    }
 
- @Override
- protected SoundEvent getHurtSound(DamageSource source) {
- return SoundEvents.ENTITY_PLAYER_HURT;
- }
+    @Override
+    protected SoundEvent getHurtSound(DamageSource source) {
+        return SoundEvents.PLAYER_HURT;
+    }
 
- @Override
- protected SoundEvent getDeathSound() {
- return SoundEvents.ENTITY_PLAYER_LEVELUP;
- }
+    @Override
+    protected SoundEvent getDeathSound() {
+        return SoundEvents.PLAYER_LEVELUP;
+    }
 
- @Override
- public void onDeath(DamageSource source) {
- super.onDeath(source);
- if (!this.getWorld().isClient) {
- this.getWorld().getPlayers().forEach(p ->
- p.sendMessage(Text.literal("§a§lHo Ho Ho! Santa has been defeated! Merry Christmas!"), false)
- );
- }
- }
+    @Override
+    public void die(DamageSource source) {
+        super.die(source);
+        if (!this.level().isClientSide) {
+            this.level().players().forEach(p ->
+                    p.sendSystemMessage(Component.literal("§a§lHo Ho Ho! Santa has been defeated! Merry Christmas!"))
+            );
+        }
+    }
+
+    @Override
+    public boolean removeWhenFarAway(double distance) {
+        return false;
+    }
 }
